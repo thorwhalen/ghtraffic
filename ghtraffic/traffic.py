@@ -224,7 +224,11 @@ def star_weeks(repo: str, *, rest: Rest) -> Iterator[Mapping[str, Any]]:
             )
         except GitHubError as e:
             # past the last page is an error, not an empty list, for some repos: the end
-            if page > 1 and e.status in HISTORY_UNAVAILABLE_STATUSES and not e.is_rate_limit:
+            if (
+                page > 1
+                and e.status in HISTORY_UNAVAILABLE_STATUSES
+                and not e.is_rate_limit
+            ):
                 return
             raise
         yield from weeks or ()
@@ -252,7 +256,9 @@ def star_history_from_weeks(repo: str, weeks) -> list[dict]:
             if n:
                 per_day[(start + timedelta(days=offset)).isoformat()] += n
         missing = entry.get("total", 0) - sum(days)
-        if missing > 0:  # a week whose days do not add up: keep its stars, on its first day
+        if (
+            missing > 0
+        ):  # a week whose days do not add up: keep its stars, on its first day
             per_day[start.isoformat()] += missing
     return star_history_rows(
         repo, [day for day, n in sorted(per_day.items()) for _ in range(n)]
@@ -278,6 +284,7 @@ def star_history(repo: str, *, graphql: GraphQL, rest: Rest | None = None) -> St
     rows = star_history_rows(repo, list(starred_dates(repo, graphql=graphql)))
     if not rows:  # no starredAt without push access: nothing learned, so not a backfill
         raise GitHubError(
-            0, f"no star history for {repo}: the endpoint is unavailable and the stargazers listing is empty"
+            0,
+            f"no star history for {repo}: the endpoint is unavailable and the stargazers listing is empty",
         )
     return StarRows(rows, source=SOURCE_STARGAZERS)
