@@ -31,9 +31,14 @@ def _node(name, *, perm="WRITE", stars=0, private=False, fork=False):
 class FakeGitHub:
     """Serves a fixed world; ``days`` is the 14-day window currently visible."""
 
-    def __init__(self, days, *, views=3, forbidden=(), sso=(), star_fail=None):
+    def __init__(
+        self, days, *, views=3, forbidden=(), sso=(), star_fail=None, history=None
+    ):
         self.days, self.views, self.forbidden = days, views, set(forbidden)
         self.sso, self.star_fail = set(sso), star_fail
+        self.history = (
+            history  # the star-history endpoint's weeks; None: unavailable (404)
+        )
         self.calls = []
         self.nodes = {
             "me": [_node("me/a", stars=2), _node("me/b", perm="READ")],
@@ -53,6 +58,11 @@ class FakeGitHub:
             raise GitHubError(
                 403, "Resource protected by organization SAML enforcement", path=path
             )
+        if "/stargazers/history" in path:
+            if self.history is None:
+                raise GitHubError(404, "Not Found", path=path)
+            page = int(path.split("&page=")[1])
+            return self.history[(page - 1) * 30 : page * 30]
         kind = path.split("/traffic/")[1].split("?")[0]
         if kind in ("views", "clones"):
             series = [
@@ -151,10 +161,16 @@ def test_snapshots_follow_cadence(tmp_path):
     assert _run(store, gh, "2026-11-10T03:00:00").snapshots == 3
     gh.calls.clear()
     assert _run(store, gh, "2026-11-12T03:00:00").snapshots == 0
-    assert any("popular" in c for c in gh.calls)  # the 'latest' table is refreshed every run
+    assert any(
+        "popular" in c for c in gh.calls
+    )  # the 'latest' table is refreshed every run
     assert len({r["fetched"] for r in read_table(store, TABLES["popular_latest"])}) == 1
-    assert {r["fetched"] for r in read_table(store, TABLES["popular_latest"])} == {"2026-11-12"}
-    assert {r["fetched"] for r in read_table(store, TABLES["referrers"])} == {"2026-11-10"}  # not a snapshot day
+    assert {r["fetched"] for r in read_table(store, TABLES["popular_latest"])} == {
+        "2026-11-12"
+    }
+    assert {r["fetched"] for r in read_table(store, TABLES["referrers"])} == {
+        "2026-11-10"
+    }  # not a snapshot day
     assert _run(store, gh, "2026-11-23T03:00:00").snapshots == 0
     assert _run(store, gh, "2026-11-24T03:00:00").snapshots == 3
     refs = read_table(store, TABLES["referrers"])
@@ -404,7 +420,9 @@ def test_first_seen_keeps_the_oldest_day(tmp_path):
     assert {r["last_seen"] for r in repos.values()} == {"2026-11-12"}
 
 
-def test_first_seen_of_a_repo_recorded_before_the_column_comes_from_its_first_snapshot(tmp_path):
+def test_first_seen_of_a_repo_recorded_before_the_column_comes_from_its_first_snapshot(
+    tmp_path,
+):
     store = Files(tmp_path)
     gh = FakeGitHub(_days("2026-10-27", 14))
     _run(store, gh, "2026-11-10T03:00:00")
@@ -417,3 +435,211 @@ def test_first_seen_of_a_repo_recorded_before_the_column_comes_from_its_first_sn
     got = {r["repo"]: r["first_seen"] for r in read_table(store, TABLES["repos"])}
     assert got["me/a"] == "2026-11-10"
     assert got["me/b"] == "2026-11-12"  # never snapshotted (no access): today
+
+
+# ---- star history from GitHub's star-history endpoint ----
+
+
+def _weeks(*weeks):
+    """Endpoint entries, newest first, from ``(sunday_iso, [7 daily counts])`` pairs."""
+    from datetime import datetime, timezone
+
+    out = [
+        {
+            "week": int(
+                datetime.fromisoformat(d).replace(tzinfo=timezone.utc).timestamp()
+            ),
+            "total": sum(days),
+            "days": days,
+        }
+        for d, days in weeks
+    ]
+    return sorted(out, key=lambda e: -e["week"])
+
+
+def test_history_rows_are_cumulative_by_day_from_the_weekly_entries():
+    from ghtraffic.traffic import star_history_from_weeks
+
+    weeks = _weeks(
+        ("2026-01-04", [1, 0, 0, 0, 0, 0, 2]), ("2025-12-28", [0, 0, 3, 0, 0, 0, 0])
+    )
+    got = star_history_from_weeks("me/a", weeks)
+    assert [(r["date"], r["stars"]) for r in got] == [
+        ("2025-12-30", 3),
+        ("2026-01-04", 4),
+        ("2026-01-10", 6),
+    ]
+    assert all(r["forks"] == "" and r["watchers"] == "" for r in got)
+    assert star_history_from_weeks("me/a", []) == []
+
+
+def test_star_weeks_walks_pages_until_a_short_one():
+    from ghtraffic.traffic import star_weeks
+
+    week = {"week": 0, "total": 0, "days": [0] * 7}
+    pages = {1: [week] * 30, 2: [week] * 30, 3: [week] * 5}
+    asked = []
+
+    def rest(path):
+        asked.append(path)
+        return pages[int(path.split("&page=")[1])]
+
+    assert len(list(star_weeks("me/a", rest=rest))) == 65
+    assert [p.split("?")[1] for p in asked] == [
+        f"per_page=30&page={n}" for n in (1, 2, 3)
+    ]
+
+
+def test_backfill_uses_the_history_endpoint_for_repos_without_push_access(tmp_path):
+    store = Files(tmp_path)
+    history = _weeks(
+        ("2025-02-23", [0, 0, 0, 0, 0, 0, 1]), ("2025-05-25", [0, 0, 0, 0, 0, 0, 1])
+    )
+    gh = FakeGitHub(_days("2026-10-27", 14), history=history)
+    gh.nodes["me"][1]["stargazerCount"] = 2  # me/b: READ permission, no push access
+    _run(store, gh, "2026-11-10T03:00:00")
+    stars = [s for s in read_table(store, TABLES["stars"]) if s["repo"] == "me/b"]
+    assert [(s["date"], s["stars"]) for s in stars][:2] == [
+        ("2025-03-01", 1),
+        ("2025-05-31", 2),
+    ]
+    backfills = {b["repo"]: b["source"] for b in read_table(store, TABLES["backfills"])}
+    assert backfills["me/a"] == backfills["me/b"] == "history"
+
+
+def test_backfill_falls_back_to_stargazers_where_the_endpoint_is_unavailable(tmp_path):
+    store = Files(tmp_path)
+    gh = FakeGitHub(_days("2026-10-27", 14), history=None)  # 404
+    _run(store, gh, "2026-11-10T03:00:00")
+    sources = {b["repo"]: b["source"] for b in read_table(store, TABLES["backfills"])}
+    assert sources["me/a"] == "stargazers"
+    n = len(gh.calls)
+    _run(store, gh, "2026-11-14T03:00:00")  # a known source is not redone
+    assert not any("stargazers/history" in c for c in gh.calls[n:])
+
+
+def test_legacy_backfills_without_a_source_are_redone_once_from_the_endpoint(tmp_path):
+    store = Files(tmp_path)
+    store["backfills.csv"] = "repo,kind,date\nme/a,stars,2026-11-01\n"
+    history = _weeks(("2025-02-23", [0, 0, 0, 0, 0, 0, 1]))
+    gh = FakeGitHub(_days("2026-10-27", 14), history=history)
+    _run(store, gh, "2026-11-10T03:00:00")
+    sources = {b["repo"]: b["source"] for b in read_table(store, TABLES["backfills"])}
+    assert sources["me/a"] == "history"
+    n = len(gh.calls)
+    _run(store, gh, "2026-11-14T03:00:00")
+    assert not any("stargazers/history" in c for c in gh.calls[n:])
+
+
+def test_history_never_overwrites_a_live_measured_day(tmp_path):
+    store = Files(tmp_path)
+    store["stars.csv"] = "date,repo,stars,forks,watchers\n2026-11-03,me/a,9,1,1\n"
+    history = _weeks(("2026-11-01", [1, 1, 1, 1, 1, 1, 1]))
+    gh = FakeGitHub(_days("2026-10-27", 14), history=history)
+    _run(store, gh, "2026-11-10T03:00:00")
+    stars = {
+        s["date"]: s["stars"]
+        for s in read_table(store, TABLES["stars"])
+        if s["repo"] == "me/a"
+    }
+    assert (
+        stars["2026-11-03"] == 9 and "2026-11-01" in stars and "2026-11-04" not in stars
+    )
+
+
+def test_a_rate_limited_history_raises_instead_of_falling_back():
+    from ghtraffic.traffic import star_history
+
+    def rest(path):
+        raise GitHubError(403, "API rate limit exceeded", path=path)
+
+    with pytest.raises(GitHubError):
+        star_history("me/a", graphql=lambda *a: pytest.fail("fell back"), rest=rest)
+
+
+def test_a_custom_star_history_without_rest_still_works(tmp_path):
+    store = Files(tmp_path)
+    gh = FakeGitHub(_days("2026-10-27", 14))
+    seen = []
+
+    def mine(repo, *, graphql):
+        seen.append(repo)
+        return [
+            {
+                "date": "2025-01-01",
+                "repo": repo,
+                "stars": 1,
+                "forks": "",
+                "watchers": "",
+            }
+        ]
+
+    collect(
+        load_settings(owners=("me",)),
+        store=store,
+        rest=gh.rest,
+        graphql=gh.graphql,
+        star_history=mine,
+        now=lambda: datetime(2026, 11, 10, 3, tzinfo=timezone.utc),
+        log=lambda s: None,
+    )
+    assert "me/a" in seen
+    assert {b["source"] for b in read_table(store, TABLES["backfills"])} == {"custom"}
+
+
+def test_a_redo_replaces_old_lower_bound_rows_instead_of_merging(tmp_path):
+    store = Files(tmp_path)
+    store["stars.csv"] = (
+        "date,repo,stars,forks,watchers\n"
+        "2025-03-02,me/a,1,,\n2025-03-09,me/a,2,,\n2026-11-01,me/a,5,1,1\n"
+    )
+    store["backfills.csv"] = "repo,kind,date\nme/a,stars,2026-11-01\n"
+    history = _weeks(("2025-02-23", [0, 0, 0, 0, 0, 0, 1]), ("2025-03-02", [0, 0, 0, 0, 0, 0, 1]))
+    gh = FakeGitHub(_days("2026-10-27", 14), history=history)
+    _run(store, gh, "2026-11-10T03:00:00")
+    stars = [(s["date"], s["stars"]) for s in read_table(store, TABLES["stars"]) if s["repo"] == "me/a"]
+    assert stars[:2] == [("2025-03-01", 1), ("2025-03-08", 2)]  # the old 03-02, 03-09 are gone
+    assert ("2026-11-01", 5) in stars  # a live row stays
+
+
+def test_an_error_past_the_last_page_ends_the_list():
+    from ghtraffic.traffic import star_weeks
+
+    week = {"week": 0, "total": 0, "days": [0] * 7}
+
+    def rest(path):
+        if "page=2" in path:
+            raise GitHubError(422, "Validation Failed", path=path)
+        return [week] * 30
+
+    assert len(list(star_weeks("me/a", rest=rest))) == 30
+
+
+def test_a_week_whose_days_do_not_add_up_keeps_its_stars():
+    from ghtraffic.traffic import star_history_from_weeks
+
+    got = star_history_from_weeks("a/b", [{"week": 1767484800, "total": 3, "days": [1]}])
+    assert [(r["date"], r["stars"]) for r in got] == [("2026-01-04", 3)]
+
+
+def test_an_empty_fallback_is_not_recorded_as_a_backfill(tmp_path):
+    from ghtraffic.traffic import star_history
+
+    def rest(path):
+        raise GitHubError(404, "Not Found", path=path)
+
+    def graphql(q, v):
+        return {"repository": {"stargazers": {"pageInfo": {"hasNextPage": False}, "edges": []}}}
+
+    with pytest.raises(GitHubError):
+        star_history("me/a", graphql=graphql, rest=rest)
+
+
+def test_dashboard_column_kinds_cover_every_column():
+    import re
+    from pathlib import Path
+
+    ts = (Path(__file__).parents[1] / "dashboard/src/schema.ts").read_text()
+    block = re.search(r"export const COLUMN_KINDS = \{(.*?)\} as const", ts, re.S).group(1)
+    kinds = set(re.findall(r"^\s*(\w+):", block, re.M))
+    assert {c for spec in TABLES.values() for c in spec.columns} <= kinds
