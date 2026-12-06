@@ -199,6 +199,8 @@ HISTORY_MAX_PAGES = 100
 #: the stargazers listing (a lower bound, push access only), or unknown (rows written
 #: before the column existed, which were all stargazer-based).
 SOURCE_HISTORY, SOURCE_STARGAZERS, SOURCE_UNKNOWN = "history", "stargazers", ""
+#: Statuses meaning "this endpoint is not available here" (as opposed to a transient failure).
+HISTORY_UNAVAILABLE_STATUSES = frozenset({404, 410, 422})
 
 
 class StarRows(list):
@@ -216,9 +218,15 @@ def star_weeks(repo: str, *, rest: Rest) -> Iterator[Mapping[str, Any]]:
     Pages walk back to the repository's creation week; an empty or short page ends it.
     """
     for page in range(1, HISTORY_MAX_PAGES + 1):
-        weeks = rest(
-            f"/repos/{repo}/stargazers/history?per_page={HISTORY_PER_PAGE}&page={page}"
-        )
+        try:
+            weeks = rest(
+                f"/repos/{repo}/stargazers/history?per_page={HISTORY_PER_PAGE}&page={page}"
+            )
+        except GitHubError as e:
+            # past the last page is an error, not an empty list, for some repos: the end
+            if page > 1 and e.status in HISTORY_UNAVAILABLE_STATUSES and not e.is_rate_limit:
+                return
+            raise
         yield from weeks or ()
         if not weeks or len(weeks) < HISTORY_PER_PAGE:
             return
@@ -239,9 +247,13 @@ def star_history_from_weeks(repo: str, weeks) -> list[dict]:
     per_day: Counter = Counter()
     for entry in weeks:
         start = datetime.fromtimestamp(entry["week"], tz=timezone.utc).date()
-        for offset, n in enumerate(entry.get("days", ())):
+        days = list(entry.get("days", ()))[:7]
+        for offset, n in enumerate(days):
             if n:
                 per_day[(start + timedelta(days=offset)).isoformat()] += n
+        missing = entry.get("total", 0) - sum(days)
+        if missing > 0:  # a week whose days do not add up: keep its stars, on its first day
+            per_day[start.isoformat()] += missing
     return star_history_rows(
         repo, [day for day, n in sorted(per_day.items()) for _ in range(n)]
     )
@@ -264,8 +276,8 @@ def star_history(repo: str, *, graphql: GraphQL, rest: Rest | None = None) -> St
             if e.is_rate_limit or e.status not in HISTORY_UNAVAILABLE_STATUSES:
                 raise
     rows = star_history_rows(repo, list(starred_dates(repo, graphql=graphql)))
+    if not rows:  # no starredAt without push access: nothing learned, so not a backfill
+        raise GitHubError(
+            0, f"no star history for {repo}: the endpoint is unavailable and the stargazers listing is empty"
+        )
     return StarRows(rows, source=SOURCE_STARGAZERS)
-
-
-#: Statuses meaning "this endpoint is not available here" (as opposed to a transient failure).
-HISTORY_UNAVAILABLE_STATUSES = frozenset({404, 410, 422})

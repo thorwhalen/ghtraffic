@@ -55,6 +55,7 @@ export const COLUMN_KINDS = {
   repo: "str",
   owner: "str",
   kind: "str",
+  source: "str",
   name: "str",
   referrer: "str",
   path: "str",

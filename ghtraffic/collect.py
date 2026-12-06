@@ -97,11 +97,36 @@ def write_manifest(store: MutableMapping, *, updated: str) -> dict:
 
 def _transports(fn: Callable, graphql, rest) -> dict:
     """The transports ``fn`` takes: ``graphql`` always, ``rest`` when it accepts it."""
-    params = inspect.signature(fn).parameters
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # a builtin or C callable: graphql only
+        params = {}
     takes_rest = "rest" in params or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
     return {"graphql": graphql, **({"rest": rest} if takes_rest else {})}
+
+
+def _forget_backfilled(store: MutableMapping, repo: str, cutoff: str) -> None:
+    """Drop ``repo``'s backfilled star rows (forks unknown) before ``cutoff``.
+
+    A redo must *replace* the old lower-bound series: merging would leave its rows on the
+    days the new series lacks (a day off, a shorter list), a sawtooth. The merge cannot
+    delete, so this rewrites the file; live rows (forks known) stay.
+    """
+    spec = TABLES["stars"]
+    path = spec.path_for({"date": cutoff, "repo": repo})
+    text = store.get(path)
+    if not text:
+        return
+    rows = csvledger.parse_csv(spec, text)
+    keep = [
+        r
+        for r in rows
+        if not (r["repo"] == repo and r["forks"] == "" and r["date"] < cutoff)
+    ]
+    if len(keep) != len(rows):
+        store[path] = csvledger.dump_csv(spec, keep)
 
 
 def _live_from(store: MutableMapping) -> dict[str, str]:
@@ -223,6 +248,7 @@ def collect(
                 else:
                     # a day measured live is never overwritten by the history's cumulative
                     cutoff = live_from.get(repo, "9999-99-99")
+                    _forget_backfilled(store, repo, cutoff)  # the old lower bound goes
                     rows["stars"] += [s for s in got if s["date"] < cutoff]
                     rows["backfills"].append(
                         {

@@ -585,3 +585,61 @@ def test_a_custom_star_history_without_rest_still_works(tmp_path):
     )
     assert "me/a" in seen
     assert {b["source"] for b in read_table(store, TABLES["backfills"])} == {"custom"}
+
+
+def test_a_redo_replaces_old_lower_bound_rows_instead_of_merging(tmp_path):
+    store = Files(tmp_path)
+    store["stars.csv"] = (
+        "date,repo,stars,forks,watchers\n"
+        "2025-03-02,me/a,1,,\n2025-03-09,me/a,2,,\n2026-11-01,me/a,5,1,1\n"
+    )
+    store["backfills.csv"] = "repo,kind,date\nme/a,stars,2026-11-01\n"
+    history = _weeks(("2025-02-23", [0, 0, 0, 0, 0, 0, 1]), ("2025-03-02", [0, 0, 0, 0, 0, 0, 1]))
+    gh = FakeGitHub(_days("2026-10-27", 14), history=history)
+    _run(store, gh, "2026-11-10T03:00:00")
+    stars = [(s["date"], s["stars"]) for s in read_table(store, TABLES["stars"]) if s["repo"] == "me/a"]
+    assert stars[:2] == [("2025-03-01", 1), ("2025-03-08", 2)]  # the old 03-02, 03-09 are gone
+    assert ("2026-11-01", 5) in stars  # a live row stays
+
+
+def test_an_error_past_the_last_page_ends_the_list():
+    from ghtraffic.traffic import star_weeks
+
+    week = {"week": 0, "total": 0, "days": [0] * 7}
+
+    def rest(path):
+        if "page=2" in path:
+            raise GitHubError(422, "Validation Failed", path=path)
+        return [week] * 30
+
+    assert len(list(star_weeks("me/a", rest=rest))) == 30
+
+
+def test_a_week_whose_days_do_not_add_up_keeps_its_stars():
+    from ghtraffic.traffic import star_history_from_weeks
+
+    got = star_history_from_weeks("a/b", [{"week": 1767484800, "total": 3, "days": [1]}])
+    assert [(r["date"], r["stars"]) for r in got] == [("2026-01-04", 3)]
+
+
+def test_an_empty_fallback_is_not_recorded_as_a_backfill(tmp_path):
+    from ghtraffic.traffic import star_history
+
+    def rest(path):
+        raise GitHubError(404, "Not Found", path=path)
+
+    def graphql(q, v):
+        return {"repository": {"stargazers": {"pageInfo": {"hasNextPage": False}, "edges": []}}}
+
+    with pytest.raises(GitHubError):
+        star_history("me/a", graphql=graphql, rest=rest)
+
+
+def test_dashboard_column_kinds_cover_every_column():
+    import re
+    from pathlib import Path
+
+    ts = (Path(__file__).parents[1] / "dashboard/src/schema.ts").read_text()
+    block = re.search(r"export const COLUMN_KINDS = \{(.*?)\} as const", ts, re.S).group(1)
+    kinds = set(re.findall(r"^\s*(\w+):", block, re.M))
+    assert {c for spec in TABLES.values() for c in spec.columns} <= kinds
