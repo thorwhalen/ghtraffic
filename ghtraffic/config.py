@@ -35,7 +35,8 @@ class Settings:
             (referrers, paths, window totals). 14 (the default) tiles the window:
             snapshots never overlap, so their counts can be added up.
         backfill_stars: on first sight of a repo, rebuild its star history from
-            stargazer dates (one GraphQL call per 100 stars).
+            GitHub's star-history endpoint (one request per 30 weeks; the stargazers
+            listing, one GraphQL call per 100 stars, where it is unavailable).
         max_workers: concurrent requests while fetching traffic.
     """
 

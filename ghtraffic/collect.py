@@ -11,6 +11,7 @@ listed in ``last_run.json``, never treated as a failure.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
@@ -37,6 +38,7 @@ from ghtraffic.tables import (
 from ghtraffic.traffic import (
     fetch_daily,
     fetch_popular,
+    SOURCE_UNKNOWN,
     popular_latest_rows,
     star_history,
 )
@@ -93,6 +95,24 @@ def write_manifest(store: MutableMapping, *, updated: str) -> dict:
     )
 
 
+def _transports(fn: Callable, graphql, rest) -> dict:
+    """The transports ``fn`` takes: ``graphql`` always, ``rest`` when it accepts it."""
+    params = inspect.signature(fn).parameters
+    takes_rest = "rest" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    return {"graphql": graphql, **({"rest": rest} if takes_rest else {})}
+
+
+def _live_from(store: MutableMapping) -> dict[str, str]:
+    """The first day each repo has a live-measured stars row (its forks are known)."""
+    first: dict[str, str] = {}
+    for r in read_table(store, TABLES["stars"]):
+        if r["forks"] != "" and r["date"] < first.get(r["repo"], "9999-99-99"):
+            first[r["repo"]] = r["date"]
+    return first
+
+
 def _safely(fn: Callable, repo: str):
     """``(repo, fn(repo), None)``, or ``(repo, None, error)``: one repo never sinks a run."""
     try:
@@ -147,7 +167,10 @@ def collect(
         list_repos: ``(owners, *, graphql, rest, exclude, include_forks,
             include_archived, on_error) -> records`` with the keys of
             :data:`~ghtraffic.repos.REPO_FIELDS`.
-        star_history: ``(repo, *, graphql) -> stars rows``, for the backfill.
+        star_history: ``(repo, *, graphql[, rest]) -> stars rows``, for the backfill
+            (``rest`` is passed when the callable accepts it; rows with a ``source``
+            attribute, see :class:`~ghtraffic.traffic.StarRows`, record it in
+            ``backfills``).
         now: the clock; log: where the one-line summary goes.
     """
     store = Files(DFLT_DATA_DIR) if store is None else store
@@ -181,25 +204,33 @@ def collect(
 
     # star history first, so today's live values (below) win a same-day merge
     if settings.backfill_stars:
+        # done: backfilled from a known source. Rows from before the column existed
+        # (source unknown) came from the stargazers listing, a lower bound: they are
+        # redone once, from the star-history endpoint where it is available.
         done = {
             r["repo"]
             for r in read_table(store, TABLES["backfills"])
             if r["kind"] == "stars"
+            and r.get("source", SOURCE_UNKNOWN) != SOURCE_UNKNOWN
         }
-        todo = [
-            r["repo"]
-            for r in repos
-            if r["stars"] and r["can_push"] and r["repo"] not in done
-        ]
-        backfill = partial(star_history, graphql=graphql)
+        todo = [r["repo"] for r in repos if r["stars"] and r["repo"] not in done]
+        backfill = partial(star_history, **_transports(star_history, graphql, rest))
+        live_from = _live_from(store) if todo else {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for repo, got, err in pool.map(lambda r: _safely(backfill, r), todo):
                 if err is not None:
                     report.errors[repo] = f"star backfill: {err}"  # retried next run
                 else:
-                    rows["stars"] += got
+                    # a day measured live is never overwritten by the history's cumulative
+                    cutoff = live_from.get(repo, "9999-99-99")
+                    rows["stars"] += [s for s in got if s["date"] < cutoff]
                     rows["backfills"].append(
-                        {"repo": repo, "kind": "stars", "date": fetched}
+                        {
+                            "repo": repo,
+                            "kind": "stars",
+                            "date": fetched,
+                            "source": getattr(got, "source", "custom"),
+                        }
                     )
     rows["stars"] += [
         {"date": fetched, **{k: r[k] for k in ("repo", "stars", "forks", "watchers")}}

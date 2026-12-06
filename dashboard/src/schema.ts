@@ -23,7 +23,7 @@ export const TABLE_COLUMNS = {
   "paths": ["fetched", "repo", "path", "title", "count", "uniques"],
   "popular_latest": ["fetched", "repo", "kind", "name", "title", "count", "uniques"],
   "stars": ["date", "repo", "stars", "forks", "watchers"],
-  "backfills": ["repo", "kind", "date"],
+  "backfills": ["repo", "kind", "date", "source"],
   "repos": ["repo", "owner", "private", "fork", "archived", "can_push", "language", "created_at", "pushed_at", "description", "last_seen", "first_seen"],
   "runs": ["started_at", "duration_s", "repos_listed", "repos_collected", "repos_no_access", "snapshots", "errors"]
 } as const;

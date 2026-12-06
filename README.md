@@ -94,7 +94,7 @@ Plain CSV, one table per kind, split by year, sorted by date so each run adds li
 | `referrers/YYYY.csv`, `paths/YYYY.csv` | the top 10 over the 14 days before `fetched`; snapshots are 14 days apart, so they never overlap |
 | `stars.csv` | `date,repo,stars,forks,watchers`: a row only when something changed |
 | `repos.csv` | current metadata of every repo seen |
-| `backfills.csv` | when each repo's star history was rebuilt (a failed backfill is retried next run) |
+| `backfills.csv` | when each repo's star history was rebuilt, and from which `source` (a failed backfill is retried next run) |
 | `runs.csv`, `last_run.json` | one row per run; the last run's details (repos without access, errors) |
 
 A day seen by several runs keeps the largest value of each field, so overlapping windows, re-runs and partial days all merge to the same result. Why this layout, and the alternatives: [docs/adr/0001-storage.md](docs/adr/0001-storage.md).
@@ -106,6 +106,6 @@ One job per run, about 1 minute (a few minutes for the cold start with star hist
 ## Limits
 
 - GitHub keeps traffic for 14 days. Nothing earlier can be recovered, except star history.
-- Star history counts current stargazers by the date they starred; unstars are invisible.
+- Star history comes from GitHub's star-history endpoint, back to each repo's creation, for any repo the token can see. It counts stars created, so unstars are not subtracted; each run's live count corrects it from then on. Older runs that used the stargazers listing are rebuilt once.
 - Referrers and paths are GitHub's top 10 per repo only. Snapshots are 14 days apart so they can be added up; a missed snapshot run loses the referrer and path data of the days it slipped by (daily views and clones are unaffected).
 - One token for every owner means a classic token (fine-grained tokens are per owner).

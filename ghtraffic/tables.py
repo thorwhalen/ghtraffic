@@ -125,10 +125,12 @@ TABLES: dict[str, TableSpec] = {
         ),
         TableSpec(
             "backfills",
-            ("repo", "kind", "date"),
+            ("repo", "kind", "date", "source"),
             key=("repo", "kind"),
             merge="upsert",
-            description="When each repo's history was backfilled (kind: stars), "
+            description="When each repo's history was backfilled (kind: stars) and from "
+            "which source (history: GitHub's star-history endpoint; stargazers: the "
+            "stargazers listing, a lower bound; empty: before the column existed), "
             "so a failed backfill is retried and a successful one is not repeated.",
         ),
         TableSpec(

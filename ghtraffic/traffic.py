@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator, Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ghtraffic.github import GitHubError, GraphQL, Rest
@@ -191,6 +192,80 @@ def star_history_rows(repo: str, dates: list[str]) -> list[dict]:
     return rows
 
 
-def star_history(repo: str, *, graphql: GraphQL) -> list[dict]:
-    """A repo's star history rows (the default ``star_history=`` of ``collect``)."""
-    return star_history_rows(repo, list(starred_dates(repo, graphql=graphql)))
+#: Weeks per page of the star-history endpoint (its maximum), and its page limit (57 years).
+HISTORY_PER_PAGE = 30
+HISTORY_MAX_PAGES = 100
+#: ``backfills.source`` values: the star-history endpoint (complete, any public repo),
+#: the stargazers listing (a lower bound, push access only), or unknown (rows written
+#: before the column existed, which were all stargazer-based).
+SOURCE_HISTORY, SOURCE_STARGAZERS, SOURCE_UNKNOWN = "history", "stargazers", ""
+
+
+class StarRows(list):
+    """Star rows that know which source they came from (``source``), for ``backfills``."""
+
+    def __init__(self, rows=(), *, source: str = SOURCE_UNKNOWN):
+        super().__init__(rows)
+        self.source = source
+
+
+def star_weeks(repo: str, *, rest: Rest) -> Iterator[Mapping[str, Any]]:
+    """The weekly entries of ``GET /repos/{repo}/stargazers/history``, newest first.
+
+    Each is ``{"week": <unix start>, "total": n, "days": [7 daily counts, Sunday first]}``.
+    Pages walk back to the repository's creation week; an empty or short page ends it.
+    """
+    for page in range(1, HISTORY_MAX_PAGES + 1):
+        weeks = rest(
+            f"/repos/{repo}/stargazers/history?per_page={HISTORY_PER_PAGE}&page={page}"
+        )
+        yield from weeks or ()
+        if not weeks or len(weeks) < HISTORY_PER_PAGE:
+            return
+
+
+def star_history_from_weeks(repo: str, weeks) -> list[dict]:
+    """Cumulative star rows (one per day with new stars) from the endpoint's weekly entries.
+
+    The endpoint counts stars *created*, so an unstar is never subtracted: the last
+    cumulative value can exceed the live count, and the live rows ``collect`` writes
+    each run correct it from then on.
+
+    >>> weeks = [{"week": 1767484800, "total": 3, "days": [0, 2, 0, 1, 0, 0, 0]},
+    ...          {"week": 1766880000, "total": 1, "days": [0, 0, 0, 0, 0, 1, 0]}]
+    >>> [(r["date"], r["stars"]) for r in star_history_from_weeks("a/b", weeks)]
+    [('2026-01-02', 1), ('2026-01-05', 3), ('2026-01-07', 4)]
+    """
+    per_day: Counter = Counter()
+    for entry in weeks:
+        start = datetime.fromtimestamp(entry["week"], tz=timezone.utc).date()
+        for offset, n in enumerate(entry.get("days", ())):
+            if n:
+                per_day[(start + timedelta(days=offset)).isoformat()] += n
+    return star_history_rows(
+        repo, [day for day, n in sorted(per_day.items()) for _ in range(n)]
+    )
+
+
+def star_history(repo: str, *, graphql: GraphQL, rest: Rest | None = None) -> StarRows:
+    """A repo's star history rows (the default ``star_history=`` of ``collect``).
+
+    From GitHub's star-history endpoint when ``rest`` is given: complete back to the
+    repo's creation, for any repo the token can see, with no identities. Where the
+    endpoint is unavailable (an older GitHub Enterprise Server, a refused request) it
+    falls back to the stargazers listing, a lower bound for repos you can push to.
+    A rate limit is not a refusal: it raises, and the backfill is retried next run.
+    """
+    if rest is not None:
+        try:
+            rows = star_history_from_weeks(repo, star_weeks(repo, rest=rest))
+            return StarRows(rows, source=SOURCE_HISTORY)
+        except GitHubError as e:
+            if e.is_rate_limit or e.status not in HISTORY_UNAVAILABLE_STATUSES:
+                raise
+    rows = star_history_rows(repo, list(starred_dates(repo, graphql=graphql)))
+    return StarRows(rows, source=SOURCE_STARGAZERS)
+
+
+#: Statuses meaning "this endpoint is not available here" (as opposed to a transient failure).
+HISTORY_UNAVAILABLE_STATUSES = frozenset({404, 410, 422})
