@@ -136,6 +136,17 @@ function bySnapshot<R extends { repo: string; fetched: string }>(rows: R[]): Sna
 }
 
 /**
+ * Snapshots, with the latest window of each repo added or, on a day that has both, in their
+ * place: a snapshot run writes the same rows to both tables, and later runs that day only refresh
+ * the latest.
+ */
+function withLatest<R extends { repo: string; fetched: string }>(snapshots: R[], latest: R[]): Snapshots<R> {
+  const out = bySnapshot(snapshots);
+  for (const [repo, days] of bySnapshot(latest)) out.set(repo, new Map([...(out.get(repo) ?? []), ...days]));
+  return out;
+}
+
+/**
  * Star rows per repo, sorted by date, with empty forks/watchers replaced by the
  * last known value (backfilled star history has no forks/watchers). Before the
  * first known value they stay `null` (unknown, drawn as nothing, summed as 0).
@@ -228,8 +239,8 @@ export function buildIndex(ds: Dataset): Index {
     windows,
     referrers: bySnapshot(tables.referrers),
     paths: bySnapshot(tables.paths),
-    referrersNow: bySnapshot([...tables.referrers, ...latestRows(tables.popular_latest, "referrer")]),
-    pathsNow: bySnapshot([...tables.paths, ...latestRows(tables.popular_latest, "path")]),
+    referrersNow: withLatest(tables.referrers, latestRows(tables.popular_latest, "referrer")),
+    pathsNow: withLatest(tables.paths, latestRows(tables.popular_latest, "path")),
   };
 }
 
