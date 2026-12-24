@@ -139,35 +139,28 @@ function bySnapshot<R extends { repo: string; fetched: string }>(rows: R[]): Sna
   return out;
 }
 
+/** An empty snapshot per repo and day: "read, and found none", not "not read". */
+function emptyOn<R>(readings: { repo: string; fetched: string }[]): Snapshots<R> {
+  const out: Snapshots<R> = new Map();
+  for (const { repo, fetched } of readings) out.set(repo, new Map([...(out.get(repo) ?? []), [fetched, []]]));
+  return out;
+}
+
+/** Snapshots laid over each other: on a day that several have, the last one counts. */
+function layered<R>(...layers: Snapshots<R>[]): Snapshots<R> {
+  const out: Snapshots<R> = new Map();
+  for (const layer of layers) for (const [repo, days] of layer) out.set(repo, new Map([...(out.get(repo) ?? []), ...days]));
+  return out;
+}
+
 /**
- * Snapshots, with the latest window of each repo added or, on a day that has both, in their
- * place: a snapshot run writes the same rows to both tables, and later runs that day only refresh
- * the latest.
+ * One kind's snapshots with the latest window of each repo, which wins on a day that has both (a
+ * snapshot run writes both, and later runs that day only refresh the latest). A snapshot run or a
+ * latest window with no rows of this kind counts as none found.
  */
-function withLatest<R extends { repo: string; fetched: string }>(snapshots: R[], latest: R[]): Snapshots<R> {
-  const out = bySnapshot(snapshots);
-  for (const [repo, days] of bySnapshot(latest)) out.set(repo, new Map([...(out.get(repo) ?? []), ...days]));
-  return out;
-}
-
-/** A repo and a day on which its referrers and paths were both read. */
-type Reading = Pick<ReferrerRow, "repo" | "fetched">;
-
-/** The same snapshots, with an empty one on each reading that has no rows: "none that day", not "not read". */
-function withEmptyReadings<R>(snapshots: Snapshots<R>, readings: Reading[]): Snapshots<R> {
-  const out: Snapshots<R> = new Map(snapshots);
-  for (const { repo, fetched } of readings) {
-    if (out.get(repo)?.has(fetched)) continue;
-    out.set(repo, new Map([...(out.get(repo) ?? []), [fetched, []]]));
-  }
-  return out;
-}
-
-/** Every reading on record: `windows` rows (one snapshot run writes them all), latest windows, and the last run's repos with none. */
-function popularReadings({ tables, lastRun }: Dataset): Reading[] {
-  const day = lastRun?.started_at.slice(0, 10) ?? "";
-  const none = DAY.test(day) ? (lastRun?.no_popular ?? []) : [];
-  return [...tables.windows, ...tables.popular_latest, ...none.map((repo) => ({ repo, fetched: day }))];
+function withLatest<R extends { repo: string; fetched: string }>({ tables, lastRun }: Dataset, snapshots: R[], latest: R[]): Snapshots<R> {
+  const none = Object.entries(lastRun?.no_popular ?? {}).map(([repo, fetched]) => ({ repo, fetched }));
+  return layered(emptyOn(tables.windows), bySnapshot(snapshots), emptyOn([...tables.popular_latest, ...none]), bySnapshot(latest));
 }
 
 /**
@@ -250,8 +243,6 @@ export function buildIndex(ds: Dataset): Index {
   }
   for (const list of windows.values()) list.sort((a, b) => a.fetched.localeCompare(b.fetched));
 
-  const readings = popularReadings(ds);
-
   return {
     repos,
     owners,
@@ -266,8 +257,8 @@ export function buildIndex(ds: Dataset): Index {
     windows,
     referrers: bySnapshot(tables.referrers),
     paths: bySnapshot(tables.paths),
-    referrersNow: withEmptyReadings(withLatest(tables.referrers, latestRows(tables.popular_latest, "referrer")), readings),
-    pathsNow: withEmptyReadings(withLatest(tables.paths, latestRows(tables.popular_latest, "path")), readings),
+    referrersNow: withLatest(ds, tables.referrers, latestRows(tables.popular_latest, "referrer")),
+    pathsNow: withLatest(ds, tables.paths, latestRows(tables.popular_latest, "path")),
   };
 }
 

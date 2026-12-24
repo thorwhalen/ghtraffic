@@ -687,6 +687,7 @@ def test_a_given_config_path_must_exist_and_the_default_may_be_missing(
     data = tmp_path / "d"
     missing = tmp_path / "typo.toml"
     argv = ("--data-dir", str(data))
+    assert _collect_cli(monkeypatch, gh, *argv, "--config", "") == 2
     assert _collect_cli(monkeypatch, gh, *argv, "--config", str(missing)) == 2
     assert str(missing) in capsys.readouterr().err
     assert not gh.calls and not data.exists()
@@ -709,16 +710,32 @@ def test_a_run_that_finds_no_referrers_or_paths_clears_the_latest_window(tmp_pat
     gh = Quiet(_days("2026-10-27", 14))
     r = _run(store, gh, "2026-11-10T03:00:00")
     everyone = {"me/a", "org/c", "org/fork"}
-    assert latest() == everyone and r.no_popular == []
+    assert latest() == everyone and r.no_popular == {}
 
     gh.quiet = {"me/a"}
     r = _run(store, gh, "2026-11-11T03:00:00")
-    assert latest() == everyone - {"me/a"} and r.no_popular == ["me/a"]
-    assert json.loads(store["last_run.json"])["no_popular"] == ["me/a"]
+    assert latest() == everyone - {"me/a"} and r.no_popular == {"me/a": "2026-11-11"}
+    assert json.loads(store["last_run.json"])["no_popular"] == {"me/a": "2026-11-11"}
 
     gh.quiet = everyone
     gh.sso = {"org/c"}  # a repo that could not be read keeps what it had
     r = _run(store, gh, "2026-11-12T03:00:00")
-    assert latest() == {"org/c"} and r.no_popular == ["me/a", "org/fork"]
+    assert latest() == {"org/c"} and set(r.no_popular) == {"me/a", "org/fork"}
+    # a run that cannot read a repo keeps what the last reading said, and its day
+    gh.sso = everyone
+    r = _run(store, gh, "2026-11-13T03:00:00")
+    assert r.no_popular == {"me/a": "2026-11-12", "org/fork": "2026-11-12"}
+    gh.quiet = gh.sso = ()
+    assert _run(store, gh, "2026-11-14T03:00:00").no_popular == {}
+    assert latest() == everyone
     # the snapshots, taken on their own day, are history: they stay
     assert {x["repo"] for x in read_table(store, TABLES["referrers"])} == everyone
+
+
+def test_guard_refuses_when_it_cannot_read_the_repo(tmp_path, monkeypatch, capsys):
+    def refused(path):
+        raise GitHubError(401, "Bad credentials", path=path)
+
+    monkeypatch.setattr("ghtraffic.github.make_rest", lambda: refused)
+    assert main(["guard", "--data-dir", str(tmp_path), "--repo", "me/data"]) == 1
+    assert "HTTP 401" in capsys.readouterr().err

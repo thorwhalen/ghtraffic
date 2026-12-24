@@ -71,6 +71,7 @@ runs:
           git push -q && exit $status
           git fetch -q origin "$GITHUB_REF_NAME"
           git reset -q --hard "origin/$GITHUB_REF_NAME"
+          status=0
           "$RUNNER_TEMP/ghtraffic-venv/bin/python" -m ghtraffic "${args[@]}" || status=$?
           commit
         done

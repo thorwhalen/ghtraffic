@@ -243,7 +243,7 @@ describe("snapshots", () => {
   it("shows no older window when a later run found none", async () => {
     const files = fullFiles();
     files["popular_latest.csv"] = [TABLE_COLUMNS.popular_latest.join(","), "2026-03-10,a/one,path,/a/one,the repo,21,11"].join("\n");
-    files["last_run.json"] = JSON.stringify({ started_at: "2026-03-10T03:00:00+00:00", no_popular: ["b/two"] });
+    files["last_run.json"] = JSON.stringify({ started_at: "2026-03-10T03:00:00+00:00", no_popular: { "b/two": "2026-03-10" } });
     const manifest = JSON.parse(files["manifest.json"]);
     manifest.tables.popular_latest.files = ["popular_latest.csv"];
     files["manifest.json"] = JSON.stringify(manifest);
@@ -255,6 +255,20 @@ describe("snapshots", () => {
     // the picker's earlier days keep what was found then, and gain no day
     expect(topReferrers(now, ["a/one", "b/two"], "2026-03-08").items.map((i) => i.count)).toEqual([84, 5]);
     expect(snapshotDates(now, ["a/one", "b/two"], "2026-03-10")).toEqual(["2026-03-08", "2026-03-01"]);
+  });
+  it("reads a snapshot run that wrote totals but no referrers as none found", async () => {
+    const files = fullFiles();
+    files["windows/2026.csv"] += "2026-03-10,a/one,views,1,1\n";
+    const now = buildIndex(await loadDataset(memorySource(files)));
+    const refs = topReferrers(now, ["a/one"], "2026-03-10");
+    expect([refs.items, refs.to]).toEqual([[], "2026-03-10"]);
+  });
+  it("lets a later run of the same day that found none replace that day's snapshot", async () => {
+    const files = fullFiles();
+    files["last_run.json"] = JSON.stringify({ started_at: "2026-03-08T20:00:00+00:00", no_popular: { "a/one": "2026-03-08" } });
+    const now = buildIndex(await loadDataset(memorySource(files)));
+    expect(topReferrers(now, ["a/one"], "2026-03-10").items).toEqual([]);
+    expect(topPaths(now, ["a/one"], "2026-03-10").items).toEqual([]);
   });
   it("sums 14-day window snapshots across repos, latest per repo", () => {
     expect(windowSummary(idx, ["a/one", "b/two"], "views", "2026-03-10")).toEqual({ count: 33, uniques: 9, from: "2026-03-08", to: "2026-03-08", repos: 2 });

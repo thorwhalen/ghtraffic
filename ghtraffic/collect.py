@@ -61,8 +61,9 @@ class RunReport:
     no_access: list[str] = field(default_factory=list)
     errors: dict[str, str] = field(default_factory=dict)
     owner_errors: dict[str, str] = field(default_factory=dict)
-    #: Repos read in full whose referrers and paths both came back empty.
-    no_popular: list[str] = field(default_factory=list)
+    #: Repos whose referrers and paths both came back empty when last read, and that day.
+    #: Carried from run to run until the repo is read again.
+    no_popular: dict[str, str] = field(default_factory=dict)
     files_changed: int = 0
 
     @property
@@ -157,6 +158,15 @@ def _clear_popular_latest(store: MutableMapping, repos: Iterable[str]) -> int:
             store[path] = csvledger.dump_csv(spec, keep)
             changed += 1
     return changed
+
+
+def _last_no_popular(store: MutableMapping) -> dict[str, str]:
+    """``no_popular`` as the previous run left it (empty before the key existed)."""
+    try:
+        last = json.loads(store.get(LAST_RUN_KEY) or "{}").get("no_popular")
+    except (ValueError, AttributeError):  # not ours, or cut short
+        return {}
+    return last if isinstance(last, dict) else {}
 
 
 def _live_from(store: MutableMapping) -> dict[str, str]:
@@ -311,6 +321,7 @@ def collect(
             return got
         return {**got, **popular}
 
+    no_popular = _last_no_popular(store)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for repo, got, err in pool.map(lambda r: _safely(fetch, r), readable):
             if err is not None:
@@ -325,12 +336,13 @@ def collect(
                 continue
             report.repos_collected += 1
             report.snapshots += bool(due[repo])
+            no_popular.pop(repo, None)
             if not got["popular_latest"]:
-                report.no_popular.append(repo)
+                no_popular[repo] = fetched
             for name, table_rows in got.items():
                 rows[name] += table_rows
     report.no_access.sort()
-    report.no_popular.sort()
+    report.no_popular = dict(sorted(no_popular.items()))
 
     for name, spec in TABLES.items():
         if name != "runs" and rows[name]:
