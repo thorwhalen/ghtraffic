@@ -49,7 +49,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--fail-on-errors",
         action="store_true",
-        help="exit 1 when some repo or owner failed (never for missing access)",
+        help="exit 1 when some repo or owner failed (never for missing access); "
+        "a run that could list no repo because its owners failed always exits 1",
     )
     _add_settings_flags(c)
 
@@ -97,12 +98,22 @@ def main(argv=None) -> int:
     """Entry point of the ``ghtraffic`` command."""
     args = _parser().parse_args(argv)
     if args.cmd == "collect":
+        if args.config and not Path(args.config).is_file():
+            print(f"ghtraffic: no config file at {args.config}", file=sys.stderr)
+            return 2
         data_dir = Path(args.data_dir)
         overrides = {f.name: getattr(args, f.name) for f in fields(Settings)}
         settings = load_settings(
             args.config or data_dir / DFLT_CONFIG_FILENAME, **overrides
         )
         report = collect(settings, store=Files(data_dir), log=print)
+        if report.nothing_listed:
+            print(
+                "ghtraffic: no repo could be listed, so nothing was collected; "
+                "check the token (messages are in last_run.json)",
+                file=sys.stderr,
+            )
+            return 1
         failed = report.errors or report.owner_errors
         return 1 if (args.fail_on_errors and failed) else 0
     if args.cmd == "init":

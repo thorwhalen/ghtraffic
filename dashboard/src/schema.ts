@@ -203,5 +203,7 @@ export const LastRunSchema = z.looseObject({
   no_access: z._default(z.array(z.string()), []),
   errors: z._default(z.record(z.string(), z.string()), {}),
   owner_errors: z._default(z.record(z.string(), z.string()), {}),
+  /** Repos the run read in full and found without referrers or paths. */
+  no_popular: z._default(z.array(z.string()), []),
 });
 export type LastRun = z.infer<typeof LastRunSchema>;

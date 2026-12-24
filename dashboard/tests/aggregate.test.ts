@@ -13,6 +13,7 @@ import {
   resolveGran,
   resolveRange,
   selectRepos,
+  snapshotDates,
   sortRows,
   starSeries,
   starSummary,
@@ -27,6 +28,7 @@ import { assignSlots } from "../src/colors";
 import { addDays, weekStart } from "../src/dates";
 import { DEFAULT_FILTERS } from "../src/filters";
 import { loadDataset } from "../src/load";
+import { TABLE_COLUMNS } from "../src/schema";
 import { fullFiles, memorySource } from "./fixtures";
 
 let idx: Index;
@@ -111,6 +113,18 @@ describe("ranges and growth", () => {
     const covered = bucketCovered(idx, "views", weeks);
     expect(covered).toEqual([false, false, true, true]);
     expect(maskUncovered([1, 2, 3, 4], covered)).toEqual([null, null, 3, 4]);
+  });
+  it("marks the days of a run that collected nothing as gaps, not zeros", async () => {
+    const files = fullFiles();
+    files["runs.csv"] = [
+      TABLE_COLUMNS.runs.join(","),
+      "2026-03-10T03:00:00+00:00,1.5,2,2,0,2,0",
+      "2026-04-10T03:00:00+00:00,0.2,0,0,0,0,1",
+    ].join("\n");
+    const { covered } = buildIndex(await loadDataset(memorySource(files)));
+    expect(covered.views.has("2026-03-10")).toBe(true);
+    expect(covered.views.has("2026-04-01")).toBe(false);
+    expect(covered.clones.has("2026-04-10")).toBe(false);
   });
   it("treats days before a repo's first_seen as gaps, not zeros", () => {
     const weeks = makeBuckets({ start: "2026-02-09", end: "2026-03-08" }, "week");
@@ -225,6 +239,22 @@ describe("snapshots", () => {
     expect(topPaths(both, ["a/one"], "2026-03-10").items.map((i) => [i.key, i.count])).toEqual([["/a/one", 20]]);
     expect(topReferrers(both, ["b/two"], "2026-03-10").items.map((i) => i.count)).toEqual([4]);
     expect(topReferrers(both, ["a/one"], "2026-03-07").items.map((i) => i.count)).toEqual([100]);
+  });
+  it("shows no older window when a later run found none", async () => {
+    const files = fullFiles();
+    files["popular_latest.csv"] = [TABLE_COLUMNS.popular_latest.join(","), "2026-03-10,a/one,path,/a/one,the repo,21,11"].join("\n");
+    files["last_run.json"] = JSON.stringify({ started_at: "2026-03-10T03:00:00+00:00", no_popular: ["b/two"] });
+    const manifest = JSON.parse(files["manifest.json"]);
+    manifest.tables.popular_latest.files = ["popular_latest.csv"];
+    files["manifest.json"] = JSON.stringify(manifest);
+    const now = buildIndex(await loadDataset(memorySource(files)));
+    // a/one: paths but no referrers on Mar 10; b/two: neither
+    const refs = topReferrers(now, ["a/one", "b/two"], "2026-03-10");
+    expect([refs.items, refs.from, refs.to]).toEqual([[], "2026-03-10", "2026-03-10"]);
+    expect(topPaths(now, ["a/one", "b/two"], "2026-03-10").items.map((i) => i.count)).toEqual([21]);
+    // the picker's earlier days keep what was found then, and gain no day
+    expect(topReferrers(now, ["a/one", "b/two"], "2026-03-08").items.map((i) => i.count)).toEqual([84, 5]);
+    expect(snapshotDates(now, ["a/one", "b/two"], "2026-03-10")).toEqual(["2026-03-08", "2026-03-01"]);
   });
   it("sums 14-day window snapshots across repos, latest per repo", () => {
     expect(windowSummary(idx, ["a/one", "b/two"], "views", "2026-03-10")).toEqual({ count: 33, uniques: 9, from: "2026-03-08", to: "2026-03-08", repos: 2 });

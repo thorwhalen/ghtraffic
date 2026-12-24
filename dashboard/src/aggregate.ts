@@ -62,7 +62,7 @@ export interface Index {
   anchor: string;
   /**
    * Days the collector actually saw, per kind: any day with a row of that
-   * kind, plus the 14-day window before each run (GitHub lists zero days, and
+   * kind, plus the 14-day window before each run that collected some repo (GitHub lists zero days, and
    * they are dropped, so a seen day with no row means 0). A day outside the
    * set was never collected: charts draw it as a gap, not as zero. Per kind,
    * because GitHub's clones history can reach further back than its views.
@@ -74,7 +74,8 @@ export interface Index {
   paths: Snapshots<PathRow>;
   /**
    * The same two, plus the `popular_latest` rows (refreshed every run), for "now":
-   * a repo's newest window is whichever of snapshot and latest is newer. The
+   * a repo's newest window is whichever of snapshot and latest is newer, and an
+   * empty list when a run read it and found none. The
    * "as of" picker lists only `referrers`/`paths` dates.
    */
   referrersNow: Snapshots<ReferrerRow>;
@@ -82,6 +83,9 @@ export interface Index {
 }
 
 // ------------------------------------------------------------------- index
+
+/** An ISO day. */
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** GitHub serves the last 14 days of daily traffic. */
 export const GITHUB_WINDOW_DAYS = 14;
@@ -146,6 +150,26 @@ function withLatest<R extends { repo: string; fetched: string }>(snapshots: R[],
   return out;
 }
 
+/** A repo and a day on which its referrers and paths were both read. */
+type Reading = Pick<ReferrerRow, "repo" | "fetched">;
+
+/** The same snapshots, with an empty one on each reading that has no rows: "none that day", not "not read". */
+function withEmptyReadings<R>(snapshots: Snapshots<R>, readings: Reading[]): Snapshots<R> {
+  const out: Snapshots<R> = new Map(snapshots);
+  for (const { repo, fetched } of readings) {
+    if (out.get(repo)?.has(fetched)) continue;
+    out.set(repo, new Map([...(out.get(repo) ?? []), [fetched, []]]));
+  }
+  return out;
+}
+
+/** Every reading on record: `windows` rows (one snapshot run writes them all), latest windows, and the last run's repos with none. */
+function popularReadings({ tables, lastRun }: Dataset): Reading[] {
+  const day = lastRun?.started_at.slice(0, 10) ?? "";
+  const none = DAY.test(day) ? (lastRun?.no_popular ?? []) : [];
+  return [...tables.windows, ...tables.popular_latest, ...none.map((repo) => ({ repo, fetched: day }))];
+}
+
 /**
  * Star rows per repo, sorted by date, with empty forks/watchers replaced by the
  * last known value (backfilled star history has no forks/watchers). Before the
@@ -199,13 +223,14 @@ export function buildIndex(ds: Dataset): Index {
   for (const kind of ["views", "clones"] as const) {
     for (const r of tables[kind]) covered[kind].add(r.date);
     for (const run of tables.runs) {
+      if (run.repos_collected === 0) continue; // it saw no day
       const day = run.started_at.slice(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(day)) for (const d of eachDay(addDays(day, -GITHUB_WINDOW_DAYS), day)) covered[kind].add(d);
+      if (DAY.test(day)) for (const d of eachDay(addDays(day, -GITHUB_WINDOW_DAYS), day)) covered[kind].add(d);
     }
   }
 
   const updated = manifest.updated.slice(0, 10);
-  const anchor = [updated, dataEnd].filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().pop() ?? updated;
+  const anchor = [updated, dataEnd].filter((d) => DAY.test(d)).sort().pop() ?? updated;
   if (!dataStart) dataStart = dataEnd = anchor;
 
   const byViews = (a: [string, number], b: [string, number]) => b[1] - a[1] || a[0].localeCompare(b[0]);
@@ -225,6 +250,8 @@ export function buildIndex(ds: Dataset): Index {
   }
   for (const list of windows.values()) list.sort((a, b) => a.fetched.localeCompare(b.fetched));
 
+  const readings = popularReadings(ds);
+
   return {
     repos,
     owners,
@@ -239,8 +266,8 @@ export function buildIndex(ds: Dataset): Index {
     windows,
     referrers: bySnapshot(tables.referrers),
     paths: bySnapshot(tables.paths),
-    referrersNow: withLatest(tables.referrers, latestRows(tables.popular_latest, "referrer")),
-    pathsNow: withLatest(tables.paths, latestRows(tables.popular_latest, "path")),
+    referrersNow: withEmptyReadings(withLatest(tables.referrers, latestRows(tables.popular_latest, "referrer")), readings),
+    pathsNow: withEmptyReadings(withLatest(tables.paths, latestRows(tables.popular_latest, "path")), readings),
   };
 }
 

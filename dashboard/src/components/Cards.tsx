@@ -218,14 +218,14 @@ export function TopLists({ view, repos = view.repos }: { view: View; repos?: str
         {refs.items.length ? (
           <RankedBars items={refs.items.map((i) => ({ key: i.key, label: i.label, value: i.count, note: note(i.repos) }))} />
         ) : (
-          <p className="muted pad">No referrer snapshot for this selection.</p>
+          <p className="muted pad">{refs.to ? "No referrers in these 14 days." : "No referrer snapshot for this selection."}</p>
         )}
       </ChartCard>
       <ChartCard title="Top paths" subtitle={snapshotCaption(paths)} controls={asOfPicker} table={topTable(paths, "Path")}>
         {paths.items.length ? (
           <RankedBars items={paths.items.map((i) => ({ key: i.key, label: i.label, value: i.count }))} />
         ) : (
-          <p className="muted pad">No path snapshot for this selection.</p>
+          <p className="muted pad">{paths.to ? "No paths in these 14 days." : "No path snapshot for this selection."}</p>
         )}
       </ChartCard>
     </>

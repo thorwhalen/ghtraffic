@@ -1,6 +1,7 @@
 """End-to-end tests of a collection run against a fake GitHub."""
 
 import json
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -643,3 +644,81 @@ def test_dashboard_column_kinds_cover_every_column():
     block = re.search(r"export const COLUMN_KINDS = \{(.*?)\} as const", ts, re.S).group(1)
     kinds = set(re.findall(r"^\s*(\w+):", block, re.M))
     assert {c for spec in TABLES.values() for c in spec.columns} <= kinds
+
+
+def _collect_cli(monkeypatch, gh, *argv):
+    module = sys.modules["ghtraffic.collect"]  # the attribute is the function
+    monkeypatch.setattr(module, "make_rest", lambda: gh.rest)
+    monkeypatch.setattr(module, "make_graphql", lambda: gh.graphql)
+    return main(["collect", *argv])
+
+
+def test_a_run_that_lists_nothing_because_owners_failed_exits_1(tmp_path, monkeypatch):
+    gh = FakeGitHub(_days("2026-10-27", 14))
+    data = ("--data-dir", str(tmp_path / "d"))
+    assert _collect_cli(monkeypatch, gh, *data, "--owners", "ghost") == 1
+    # one owner of two failed: only --fail-on-errors makes that a failure
+    some = (*data, "--owners", "me", "--owners", "ghost")
+    assert _collect_cli(monkeypatch, gh, *some) == 0
+    assert _collect_cli(monkeypatch, gh, *some, "--fail-on-errors") == 1
+
+
+def test_a_refused_token_exits_1(tmp_path, monkeypatch):
+    class Refused(FakeGitHub):
+        def rest(self, path):
+            raise GitHubError(401, "Bad credentials", path=path)
+
+    gh = Refused([])
+    assert _collect_cli(monkeypatch, gh, "--data-dir", str(tmp_path)) == 1
+    assert "@me" in json.loads((tmp_path / "last_run.json").read_text())["owner_errors"]
+
+
+def test_owners_without_repos_are_not_a_failure(tmp_path, monkeypatch):
+    gh = FakeGitHub([])
+    gh.nodes["me"] = []
+    argv = ("--data-dir", str(tmp_path), "--owners", "me")
+    assert _collect_cli(monkeypatch, gh, *argv) == 0
+
+
+def test_a_given_config_path_must_exist_and_the_default_may_be_missing(
+    tmp_path, monkeypatch, capsys
+):
+    gh = FakeGitHub(_days("2026-10-27", 14))
+    data = tmp_path / "d"
+    missing = tmp_path / "typo.toml"
+    argv = ("--data-dir", str(data))
+    assert _collect_cli(monkeypatch, gh, *argv, "--config", str(missing)) == 2
+    assert str(missing) in capsys.readouterr().err
+    assert not gh.calls and not data.exists()
+    assert _collect_cli(monkeypatch, gh, *argv) == 0
+
+
+def test_a_run_that_finds_no_referrers_or_paths_clears_the_latest_window(tmp_path):
+    class Quiet(FakeGitHub):
+        quiet = ()
+
+        def rest(self, path):
+            if "/popular/" in path and "/".join(path.split("/")[2:4]) in self.quiet:
+                return []
+            return super().rest(path)
+
+    def latest():
+        return {r["repo"] for r in read_table(store, TABLES["popular_latest"])}
+
+    store = Files(tmp_path)
+    gh = Quiet(_days("2026-10-27", 14))
+    r = _run(store, gh, "2026-11-10T03:00:00")
+    everyone = {"me/a", "org/c", "org/fork"}
+    assert latest() == everyone and r.no_popular == []
+
+    gh.quiet = {"me/a"}
+    r = _run(store, gh, "2026-11-11T03:00:00")
+    assert latest() == everyone - {"me/a"} and r.no_popular == ["me/a"]
+    assert json.loads(store["last_run.json"])["no_popular"] == ["me/a"]
+
+    gh.quiet = everyone
+    gh.sso = {"org/c"}  # a repo that could not be read keeps what it had
+    r = _run(store, gh, "2026-11-12T03:00:00")
+    assert latest() == {"org/c"} and r.no_popular == ["me/a", "org/fork"]
+    # the snapshots, taken on their own day, are history: they stay
+    assert {x["repo"] for x in read_table(store, TABLES["referrers"])} == everyone

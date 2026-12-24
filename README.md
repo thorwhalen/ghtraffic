@@ -80,6 +80,8 @@ print(report.summary())
 
 Unknown keys are refused (a typo never silently falls back to a default). Every key is also a `ghtraffic collect` flag (`--no-include-forks`, `--snapshot-every-days 7`, ...).
 
+A run in which the owners fail and no repo can be listed (an expired token, usually) exits 1 and fails the job; other errors do so only with `--fail-on-errors` (Action input `fail-on-errors`). A `--config` path you give must exist; only the default `<data-dir>/ghtraffic.toml` may be missing.
+
 Repos you cannot push to have no readable traffic: they are counted and listed in `last_run.json`, never an error. An organization policy refusing the token (SAML SSO, a ban on classic tokens) is an error, listed with the repo, so a whole org never silently reads as zero traffic. The Action log carries counts only; names and messages go to `last_run.json`.
 
 ## Data layout
@@ -90,12 +92,12 @@ Plain CSV, one table per kind, split by year, sorted by date so each run adds li
 |---|---|
 | `views/YYYY.csv`, `clones/YYYY.csv` | `date,repo,count,uniques`: one per repo and day with any traffic (no row means zero) |
 | `windows/YYYY.csv` | `fetched,repo,kind,count,uniques`: 14-day totals at each snapshot, the only true 14-day unique counts |
-| `popular_latest.csv` | `fetched,repo,kind,name,title,count,uniques`: the same top 10 (kind `referrer` or `path`), replaced per repo on every run, so the dashboard's "now" is at most a day old; costs two more API calls per repo per run |
+| `popular_latest.csv` | `fetched,repo,kind,name,title,count,uniques`: the same top 10 (kind `referrer` or `path`), replaced per repo on every run (a repo with none has no rows), so the dashboard's "now" is at most a day old; costs two more API calls per repo per run |
 | `referrers/YYYY.csv`, `paths/YYYY.csv` | the top 10 over the 14 days before `fetched`; snapshots are 14 days apart, so they never overlap |
 | `stars.csv` | `date,repo,stars,forks,watchers`: a row only when something changed |
 | `repos.csv` | current metadata of every repo seen |
 | `backfills.csv` | when each repo's star history was rebuilt, and from which `source` (a failed backfill is retried next run) |
-| `runs.csv`, `last_run.json` | one row per run; the last run's details (repos without access, errors) |
+| `runs.csv`, `last_run.json` | one row per run; the last run's details (repos without access, repos with no referrers or paths, errors) |
 
 A day seen by several runs keeps the largest value of each field, so overlapping windows, re-runs and partial days all merge to the same result. Why this layout, and the alternatives: [docs/adr/0001-storage.md](docs/adr/0001-storage.md).
 
