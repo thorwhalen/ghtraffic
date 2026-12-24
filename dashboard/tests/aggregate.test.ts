@@ -16,6 +16,7 @@ import {
   sortRows,
   starSeries,
   starSummary,
+  topPaths,
   topReferrers,
   totalOver,
   trailingBuckets,
@@ -208,6 +209,22 @@ describe("snapshots", () => {
     expect(now.items.map((i) => i.key)).toEqual(["news.com"]);
     expect(now.to).toBe("2026-03-10");
     expect(topReferrers(fresh, ["a/one"], "2026-03-09").items.map((i) => i.key)).toEqual(["google.com", "t.co"]);
+  });
+  it("counts a day once when it has both a snapshot and a latest window, and takes the latest", async () => {
+    const files = fullFiles();
+    files["popular_latest.csv"] = [
+      "fetched,repo,kind,name,title,count,uniques",
+      "2026-03-08,a/one,referrer,google.com,,90,45",
+      "2026-03-08,a/one,path,/a/one,the repo,20,10",
+    ].join("\n");
+    const manifest = JSON.parse(files["manifest.json"]);
+    manifest.tables.popular_latest = { files: ["popular_latest.csv"], columns: files["popular_latest.csv"].split("\n")[0].split(","), key: [] };
+    files["manifest.json"] = JSON.stringify(manifest);
+    const both = buildIndex(await loadDataset(memorySource(files)));
+    expect(topReferrers(both, ["a/one"], "2026-03-10").items.map((i) => [i.key, i.count, i.repos])).toEqual([["google.com", 90, ["a/one"]]]);
+    expect(topPaths(both, ["a/one"], "2026-03-10").items.map((i) => [i.key, i.count])).toEqual([["/a/one", 20]]);
+    expect(topReferrers(both, ["b/two"], "2026-03-10").items.map((i) => i.count)).toEqual([4]);
+    expect(topReferrers(both, ["a/one"], "2026-03-07").items.map((i) => i.count)).toEqual([100]);
   });
   it("sums 14-day window snapshots across repos, latest per repo", () => {
     expect(windowSummary(idx, ["a/one", "b/two"], "views", "2026-03-10")).toEqual({ count: 33, uniques: 9, from: "2026-03-08", to: "2026-03-08", repos: 2 });
