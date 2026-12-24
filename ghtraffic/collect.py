@@ -166,7 +166,9 @@ def _last_no_popular(store: MutableMapping) -> dict[str, str]:
         last = json.loads(store.get(LAST_RUN_KEY) or "{}").get("no_popular")
     except (ValueError, AttributeError):  # not ours, or cut short
         return {}
-    return last if isinstance(last, dict) else {}
+    if not isinstance(last, dict):
+        return {}
+    return {repo: day for repo, day in last.items() if isinstance(day, str)}
 
 
 def _live_from(store: MutableMapping) -> dict[str, str]:
@@ -321,7 +323,13 @@ def collect(
             return got
         return {**got, **popular}
 
-    no_popular = _last_no_popular(store)
+    # a repo no longer listed is dropped, unless its owner may just have failed
+    listed = {r["repo"] for r in repos}
+    no_popular = {
+        repo: day
+        for repo, day in _last_no_popular(store).items()
+        if repo in listed or report.owner_errors
+    }
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for repo, got, err in pool.map(lambda r: _safely(fetch, r), readable):
             if err is not None:

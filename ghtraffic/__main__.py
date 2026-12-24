@@ -107,7 +107,7 @@ def main(argv=None) -> int:
     if args.cmd == "collect":
         given = args.config
         if given is not None and (not Path(given).exists() or Path(given).is_dir()):
-            print(f"ghtraffic: no config file at {given!r}", file=sys.stderr)
+            print(f"ghtraffic: no config file at '{given}'", file=sys.stderr)
             return 2
         data_dir = Path(args.data_dir)
         overrides = {f.name: getattr(args, f.name) for f in fields(Settings)}

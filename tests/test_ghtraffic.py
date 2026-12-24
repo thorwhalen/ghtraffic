@@ -725,6 +725,8 @@ def test_a_run_that_finds_no_referrers_or_paths_clears_the_latest_window(tmp_pat
     gh.sso = everyone
     r = _run(store, gh, "2026-11-13T03:00:00")
     assert r.no_popular == {"me/a": "2026-11-12", "org/fork": "2026-11-12"}
+    r = _run(store, gh, "2026-11-13T04:00:00", exclude=["org/*"])
+    assert set(r.no_popular) == {"me/a"}  # a repo no longer listed is dropped
     gh.quiet = gh.sso = ()
     assert _run(store, gh, "2026-11-14T03:00:00").no_popular == {}
     assert latest() == everyone
