@@ -11,7 +11,7 @@ inputs:
     description: Where the history lives in the checked-out repository.
     default: "."
   config:
-    description: Path to ghtraffic.toml (default <data-dir>/ghtraffic.toml).
+    description: Path to ghtraffic.toml (default <data-dir>/ghtraffic.toml, which may be missing; a path given here must exist).
     default: ""
   commit:
     description: Commit and push the updated history.
@@ -20,7 +20,7 @@ inputs:
     description: Allow committing private repos' data into a PUBLIC data repository (refused by default).
     default: "false"
   fail-on-errors:
-    description: Fail the job when some repo or owner errored (never for missing access).
+    description: Fail the job when some repo or owner errored (never for missing access). A run that could list no repo because its owners failed always fails.
     default: "false"
 runs:
   using: composite
@@ -71,6 +71,7 @@ runs:
           git push -q && exit $status
           git fetch -q origin "$GITHUB_REF_NAME"
           git reset -q --hard "origin/$GITHUB_REF_NAME"
+          status=0
           "$RUNNER_TEMP/ghtraffic-venv/bin/python" -m ghtraffic "${args[@]}" || status=$?
           commit
         done

@@ -61,7 +61,21 @@ class RunReport:
     no_access: list[str] = field(default_factory=list)
     errors: dict[str, str] = field(default_factory=dict)
     owner_errors: dict[str, str] = field(default_factory=dict)
+    #: Repos whose referrers and paths both came back empty when last read, and that day.
+    #: Carried from run to run until the repo is read again.
+    no_popular: dict[str, str] = field(default_factory=dict)
     files_changed: int = 0
+
+    @property
+    def nothing_listed(self) -> bool:
+        """Whether owners failed and no repo at all could be listed.
+
+        >>> RunReport("t", owner_errors={"me": "HTTP 401"}).nothing_listed
+        True
+        >>> RunReport("t", owner_errors={"me": "HTTP 401"}, repos_listed=3).nothing_listed
+        False
+        """
+        return bool(self.owner_errors) and not self.repos_listed
 
     def summary(self) -> str:
         """One human line, with no repo names (safe for public logs)."""
@@ -127,6 +141,34 @@ def _forget_backfilled(store: MutableMapping, repo: str, cutoff: str) -> None:
     ]
     if len(keep) != len(rows):
         store[path] = csvledger.dump_csv(spec, keep)
+
+
+def _clear_popular_latest(store: MutableMapping, repos: Iterable[str]) -> int:
+    """Drop the ``popular_latest`` rows of ``repos``; return how many files changed.
+
+    ``replace_group`` learns its groups from the new rows, so a repo that now has
+    none would keep its previous window. The file stays, with its header.
+    """
+    spec, gone = TABLES["popular_latest"], set(repos)
+    changed = 0
+    for path in table_files(store, spec):
+        rows = csvledger.parse_csv(spec, store[path])
+        keep = [r for r in rows if r["repo"] not in gone]
+        if len(keep) != len(rows):
+            store[path] = csvledger.dump_csv(spec, keep)
+            changed += 1
+    return changed
+
+
+def _last_no_popular(store: MutableMapping) -> dict[str, str]:
+    """``no_popular`` as the previous run left it (empty before the key existed)."""
+    try:
+        last = json.loads(store.get(LAST_RUN_KEY) or "{}").get("no_popular")
+    except (ValueError, AttributeError):  # not ours, or cut short
+        return {}
+    if not isinstance(last, dict):
+        return {}
+    return {repo: day for repo, day in last.items() if isinstance(day, str)}
 
 
 def _live_from(store: MutableMapping) -> dict[str, str]:
@@ -281,6 +323,13 @@ def collect(
             return got
         return {**got, **popular}
 
+    # a repo no longer listed is dropped, unless its owner may just have failed
+    listed = {r["repo"] for r in repos}
+    no_popular = {
+        repo: day
+        for repo, day in _last_no_popular(store).items()
+        if repo in listed or report.owner_errors
+    }
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for repo, got, err in pool.map(lambda r: _safely(fetch, r), readable):
             if err is not None:
@@ -295,13 +344,18 @@ def collect(
                 continue
             report.repos_collected += 1
             report.snapshots += bool(due[repo])
+            no_popular.pop(repo, None)
+            if not got["popular_latest"]:
+                no_popular[repo] = fetched
             for name, table_rows in got.items():
                 rows[name] += table_rows
     report.no_access.sort()
+    report.no_popular = dict(sorted(no_popular.items()))
 
     for name, spec in TABLES.items():
         if name != "runs" and rows[name]:
             report.files_changed += write_rows(store, spec, rows[name])
+    report.files_changed += _clear_popular_latest(store, report.no_popular)
 
     report.duration_s = round(time.monotonic() - t0, 1)
     report.files_changed += write_rows(

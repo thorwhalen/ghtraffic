@@ -49,7 +49,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--fail-on-errors",
         action="store_true",
-        help="exit 1 when some repo or owner failed (never for missing access)",
+        help="exit 1 when some repo or owner failed (never for missing access); "
+        "a run that could list no repo because its owners failed always exits 1",
     )
     _add_settings_flags(c)
 
@@ -78,11 +79,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _guard(data_dir: str, repo: str) -> int:
-    from ghtraffic.github import make_rest
+    from ghtraffic.github import GitHubError, make_rest
 
-    if not make_rest()(f"/repos/{repo}").get("private", False) and has_private_data(
-        Files(data_dir)
-    ):
+    try:
+        public = not make_rest()(f"/repos/{repo}").get("private", False)
+    except GitHubError as e:
+        print(
+            f"ghtraffic: REFUSING to commit: cannot tell whether {repo} is public "
+            f"(HTTP {e.status}); check the token.",
+            file=sys.stderr,
+        )
+        return 1
+    if public and has_private_data(Files(data_dir)):
         print(
             f"ghtraffic: REFUSING to commit: {repo} is public and the history "
             "holds private repos. Make the data repo private, or exclude private "
@@ -97,12 +105,21 @@ def main(argv=None) -> int:
     """Entry point of the ``ghtraffic`` command."""
     args = _parser().parse_args(argv)
     if args.cmd == "collect":
+        given = args.config
+        if given is not None and (not Path(given).exists() or Path(given).is_dir()):
+            print(f"ghtraffic: no config file at '{given}'", file=sys.stderr)
+            return 2
         data_dir = Path(args.data_dir)
         overrides = {f.name: getattr(args, f.name) for f in fields(Settings)}
-        settings = load_settings(
-            args.config or data_dir / DFLT_CONFIG_FILENAME, **overrides
-        )
+        settings = load_settings(given or data_dir / DFLT_CONFIG_FILENAME, **overrides)
         report = collect(settings, store=Files(data_dir), log=print)
+        if report.nothing_listed:
+            print(
+                "ghtraffic: no repo could be listed, so nothing was collected; "
+                "check the token (its expiry, its scopes) and the owners",
+                file=sys.stderr,
+            )
+            return 1
         failed = report.errors or report.owner_errors
         return 1 if (args.fail_on_errors and failed) else 0
     if args.cmd == "init":

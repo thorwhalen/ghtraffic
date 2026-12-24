@@ -62,7 +62,7 @@ export interface Index {
   anchor: string;
   /**
    * Days the collector actually saw, per kind: any day with a row of that
-   * kind, plus the 14-day window before each run (GitHub lists zero days, and
+   * kind, plus the 14-day window before each run that collected some repo (GitHub lists zero days, and
    * they are dropped, so a seen day with no row means 0). A day outside the
    * set was never collected: charts draw it as a gap, not as zero. Per kind,
    * because GitHub's clones history can reach further back than its views.
@@ -74,7 +74,8 @@ export interface Index {
   paths: Snapshots<PathRow>;
   /**
    * The same two, plus the `popular_latest` rows (refreshed every run), for "now":
-   * a repo's newest window is whichever of snapshot and latest is newer. The
+   * a repo's newest window is whichever of snapshot and latest is newer, and an
+   * empty list when a run read it and found none. The
    * "as of" picker lists only `referrers`/`paths` dates.
    */
   referrersNow: Snapshots<ReferrerRow>;
@@ -82,6 +83,9 @@ export interface Index {
 }
 
 // ------------------------------------------------------------------- index
+
+/** An ISO day. */
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** GitHub serves the last 14 days of daily traffic. */
 export const GITHUB_WINDOW_DAYS = 14;
@@ -135,15 +139,28 @@ function bySnapshot<R extends { repo: string; fetched: string }>(rows: R[]): Sna
   return out;
 }
 
-/**
- * Snapshots, with the latest window of each repo added or, on a day that has both, in their
- * place: a snapshot run writes the same rows to both tables, and later runs that day only refresh
- * the latest.
- */
-function withLatest<R extends { repo: string; fetched: string }>(snapshots: R[], latest: R[]): Snapshots<R> {
-  const out = bySnapshot(snapshots);
-  for (const [repo, days] of bySnapshot(latest)) out.set(repo, new Map([...(out.get(repo) ?? []), ...days]));
+/** An empty snapshot per repo and day: "read, and found none", not "not read". */
+function emptyOn<R>(readings: { repo: string; fetched: string }[]): Snapshots<R> {
+  const out: Snapshots<R> = new Map();
+  for (const { repo, fetched } of readings) out.set(repo, new Map([...(out.get(repo) ?? []), [fetched, []]]));
   return out;
+}
+
+/** Snapshots laid over each other: on a day that several have, the last one counts. */
+function layered<R>(...layers: Snapshots<R>[]): Snapshots<R> {
+  const out: Snapshots<R> = new Map();
+  for (const layer of layers) for (const [repo, days] of layer) out.set(repo, new Map([...(out.get(repo) ?? []), ...days]));
+  return out;
+}
+
+/**
+ * One kind's snapshots with the latest window of each repo, which wins on a day that has both (a
+ * snapshot run writes both, and later runs that day only refresh the latest). A snapshot run or a
+ * latest window with no rows of this kind counts as none found.
+ */
+function withLatest<R extends { repo: string; fetched: string }>({ tables, lastRun }: Dataset, snapshots: R[], latest: R[]): Snapshots<R> {
+  const none = Object.entries(lastRun?.no_popular ?? {}).map(([repo, fetched]) => ({ repo, fetched }));
+  return layered(emptyOn(tables.windows), bySnapshot(snapshots), emptyOn([...tables.popular_latest, ...none]), bySnapshot(latest));
 }
 
 /**
@@ -199,13 +216,14 @@ export function buildIndex(ds: Dataset): Index {
   for (const kind of ["views", "clones"] as const) {
     for (const r of tables[kind]) covered[kind].add(r.date);
     for (const run of tables.runs) {
+      if (run.repos_collected === 0) continue; // it saw no day
       const day = run.started_at.slice(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(day)) for (const d of eachDay(addDays(day, -GITHUB_WINDOW_DAYS), day)) covered[kind].add(d);
+      if (DAY.test(day)) for (const d of eachDay(addDays(day, -GITHUB_WINDOW_DAYS), day)) covered[kind].add(d);
     }
   }
 
   const updated = manifest.updated.slice(0, 10);
-  const anchor = [updated, dataEnd].filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().pop() ?? updated;
+  const anchor = [updated, dataEnd].filter((d) => DAY.test(d)).sort().pop() ?? updated;
   if (!dataStart) dataStart = dataEnd = anchor;
 
   const byViews = (a: [string, number], b: [string, number]) => b[1] - a[1] || a[0].localeCompare(b[0]);
@@ -239,8 +257,8 @@ export function buildIndex(ds: Dataset): Index {
     windows,
     referrers: bySnapshot(tables.referrers),
     paths: bySnapshot(tables.paths),
-    referrersNow: withLatest(tables.referrers, latestRows(tables.popular_latest, "referrer")),
-    pathsNow: withLatest(tables.paths, latestRows(tables.popular_latest, "path")),
+    referrersNow: withLatest(ds, tables.referrers, latestRows(tables.popular_latest, "referrer")),
+    pathsNow: withLatest(ds, tables.paths, latestRows(tables.popular_latest, "path")),
   };
 }
 
